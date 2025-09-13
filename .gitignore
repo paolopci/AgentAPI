@@ -482,3 +482,63 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+##
+## ASP.NET Core Web + AI Agents additions
+##
+
+# Expanded dotenv patterns for API keys/secrets (AI providers, etc.)
+.env.local
+.env.*.local
+.env.development*
+.env.production*
+.env.test*
+
+# SPA/Frontend tooling (if using React/Angular/Vite/Next/Nuxt inside the solution)
+**/node_modules/
+**/dist/
+**/build/
+.next/
+.nuxt/
+.svelte-kit/
+.turbo/
+.cache/
+coverage/
+pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Python tooling (often used for AI/agents experiments or utilities)
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local data, experiment outputs, and training logs (comment out if you want them tracked)
+data/
+datasets/
+experiments/
+outputs/
+runs/
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
+tb_logs/
+
+# Local databases and vector store artifacts
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+*-journal
+*.faiss
+*.hnsw
+*.ann
