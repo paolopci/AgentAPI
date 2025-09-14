@@ -3,9 +3,47 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.UserSecrets;
 
 var builder = WebApplication.CreateBuilder(args);
+// Carica anche gli user-secrets indipendentemente dall'ambiente
+builder.Configuration.AddUserSecrets<Program>(optional: true);
+
 var app = builder.Build();
+
+// Pagina di benvenuto: semplice form per testare /xpost
+app.MapGet("/", () => Results.Content(@"<!doctype html>
+<html lang=it><meta charset=utf-8><title>X Post Generator</title>
+<style>body{font-family:system-ui,Segoe UI,Roboto,Arial;margin:2rem;max-width:780px}label{display:block;margin:.5rem 0}input{width:100%;padding:.5rem}button{padding:.5rem 1rem;margin-top:.5rem}pre{background:#f6f8fa;padding:1rem;white-space:pre-wrap}</style>
+<h1>X Post Generator</h1>
+<p>Inserisci solo il <b>Topic</b> e premi Generate. La pagina invia una POST a <code>/xpost</code>.</p>
+<form id=f>
+  <label>Topic <input name=topic required placeholder='Es. Open LLMs at home'></label>
+  <button type=submit>Generate</button>
+  <pre id=out></pre>
+</form>
+<script>
+const f=document.getElementById('f');
+const out=document.getElementById('out');
+f.addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  out.textContent='Generating...';
+  const data={ topic:f.topic.value };
+  try{
+    const r=await fetch('/xpost',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data)
+    });
+    const j=await r.json();
+    out.textContent = j.post || JSON.stringify(j,null,2);
+  }catch(err){
+    out.textContent=String(err);
+  }
+});
+</script>
+", "text/html; charset=utf-8"));
 
 // input -> POST a OpenAI /v1/responses -> output testo
 app.MapPost("/xpost", async (XPostRequest req) =>
@@ -34,24 +72,69 @@ app.MapPost("/xpost", async (XPostRequest req) =>
 
     var parsed = JsonSerializer.Deserialize<ResponsesEnvelope>(raw);
     var text = (parsed?.OutputText ?? string.Empty).Trim();
+    if (string.IsNullOrWhiteSpace(text))
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            text = TryExtractText(doc) ?? string.Empty;
+        }
+        catch { /* ignore parse fallback errors */ }
+    }
     if (text.Length > maxLen) text = text[..maxLen];
 
     return Results.Ok(new { post = text });
 });
 
-// Helper prima delle dichiarazioni di tipo (richiesto dai top-level statements)
 static string BuildPrompt(XPostRequest req, int maxLen)
 {
-    return $@"Sei un copywriter per X (Twitter).
-Genera un singolo post breve, incisivo e naturale.
-- Massimo {maxLen} caratteri
-- Niente preamboli/markdown: solo il testo
-Brief: {req.Topic}
-Audience: {req.Audience}
-Tono: {req.Tone}
-CTA: {req.CallToAction}
-Parole chiave: {req.Keywords}
-Output: solo il testo del post, senza virgolette.";
+    var topic = req.Topic ?? string.Empty;
+    return $@"You are an expert social media manager, and you excel at crafting viral and highly engaging posts for X (Twitter).
+
+Your task is to generate one post that is concise, impactful, and tailored to the topic provided by the user.
+Avoid using hashtags and lots of emojis (a few emojis are okay, but not too many).
+
+Keep the post short and focused. Structure it in a clean, readable way using line breaks and empty lines when helpful.
+Respect a maximum of {maxLen} characters. Return only the post text without quotes or markdown.
+
+Here's the topic provided by the user for which you need to generate a post:
+<topic>
+{topic}
+</topic>";
+}
+
+static string? TryExtractText(JsonDocument doc)
+{
+    var root = doc.RootElement;
+    if (root.TryGetProperty("output_text", out var ot) && ot.ValueKind == JsonValueKind.String)
+        return ot.GetString();
+
+    if (root.TryGetProperty("output", out var output) && output.ValueKind == JsonValueKind.Array && output.GetArrayLength() > 0)
+    {
+        var first = output[0];
+        if (first.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var item in content.EnumerateArray())
+            {
+                if (item.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                {
+                    sb.AppendLine(t.GetString());
+                }
+            }
+            var s = sb.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(s)) return s;
+        }
+    }
+
+    if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
+    {
+        var c0 = choices[0];
+        if (c0.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var mc) && mc.ValueKind == JsonValueKind.String)
+            return mc.GetString();
+    }
+
+    return null;
 }
 
 app.Run();
