@@ -1,94 +1,73 @@
-// Using di base per ASP.NET Core + Semantic Kernel
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
+// Program.cs semplice: POST /xpost -> chiama OpenAI /v1/responses via HttpClient e ritorna testo pronto per X
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
-// Crea il builder dell'applicazione Web (hosting + DI + config)
 var builder = WebApplication.CreateBuilder(args);
-
-// Legge la sezione di configurazione "AI" (appsettings.* oppure variabili d'ambiente)
-// AI:Provider può essere "OpenAI" o "Ollama" (def: OpenAI)
-var cfg = builder.Configuration.GetSection("AI");
-var provider = cfg["Provider"] ?? "OpenAI";
-
-// Costruisce il Kernel di Semantic Kernel in base al provider scelto
-var kernelBuilder = Kernel.CreateBuilder();
-
-if (provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase))
-{
-    // API key letta da configurazione o dalla variabile d'ambiente OPENAI_API_KEY
-    var apiKey = builder.Configuration["AI:OpenAI:ApiKey"]
-                 ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-
-    // Modello di default per OpenAI (override in appsettings o env)
-    var model = builder.Configuration["AI:OpenAI:Model"] ?? "gpt-4o-mini";
-
-    if (!string.IsNullOrWhiteSpace(apiKey))
-    {
-        // Registra il servizio ChatCompletion per OpenAI
-        kernelBuilder.AddOpenAIChatCompletion(model, apiKey!);
-    }
-}
-else if (provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
-{
-    // Config di Ollama: URL locale e modello (es. llama3, phi3, mistral, ecc.)
-    var baseUrl = builder.Configuration["AI:Ollama:BaseUrl"] ?? "http://localhost:11434";
-    var model = builder.Configuration["AI:Ollama:Model"] ?? "llama3";
-
-    // Registra il servizio ChatCompletion per Ollama
-    kernelBuilder.AddOllamaChatCompletion(model, new Uri(baseUrl));
-}
-
-var kernel = kernelBuilder.Build();
-// Rende il Kernel disponibile tramite DI (singleton)
-builder.Services.AddSingleton(kernel);
-
-// Abilita Swagger/OpenAPI per esplorare e testare gli endpoint
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
-
 var app = builder.Build();
 
-app.UseSwagger();
-app.UseSwaggerUI();
-
-// Endpoint minimale POST /chat:
-// - Crea una chat history con un messaggio di sistema e quello dell'utente
-// - Chiama il servizio di ChatCompletion del Kernel
-// - Restituisce il testo di risposta
-app.MapPost("/chat", async (Kernel k, ChatRequest req) =>
+// input -> POST a OpenAI /v1/responses -> output testo
+app.MapPost("/xpost", async (XPostRequest req) =>
 {
-    var chat = k.GetRequiredService<IChatCompletionService>();
-    var history = new ChatHistory();
+    var apiKey = builder.Configuration["AI:OpenAI:ApiKey"]
+                 ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    if (string.IsNullOrWhiteSpace(apiKey))
+        return Results.BadRequest("Missing OpenAI API Key (set OPENAI_API_KEY or AI:OpenAI:ApiKey)");
 
-    // Prompt di sistema di base (puoi specializzarlo)
-    history.AddSystemMessage("Sei un assistente utile e conciso.");
-    history.AddUserMessage(req?.Message ?? "Ciao!");
+    int maxLen = (req.MaxLength.HasValue && req.MaxLength.Value > 0) ? req.MaxLength.Value : 280;
+    string prompt = BuildPrompt(req, maxLen);
 
-    var result = await chat.GetChatMessageContentAsync(history, kernel: k);
+    var payload = new { model = req.Model ?? "gpt-4o-mini", input = prompt };
 
-    return Results.Ok(new { reply = result?.Content });
+    using var http = new HttpClient();
+    http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+    var response = await http.PostAsync(
+        "https://api.openai.com/v1/responses",
+        new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+    );
+
+    var raw = await response.Content.ReadAsStringAsync();
+    if (!response.IsSuccessStatusCode)
+        return Results.Text(raw, "application/json", Encoding.UTF8, (int)response.StatusCode);
+
+    var parsed = JsonSerializer.Deserialize<ResponsesEnvelope>(raw);
+    var text = (parsed?.OutputText ?? string.Empty).Trim();
+    if (text.Length > maxLen) text = text[..maxLen];
+
+    return Results.Ok(new { post = text });
 });
 
-// Esempio di "tool/function" esposta al Kernel: una funzione meteo
-// - Viene impacchettata in un Plugin per poter essere richiamata dal modello
-var weatherFunction = KernelFunctionFactory.CreateFromMethod(
-    (string city) => MyWeatherApi(city),
-    functionName: "GetWeather",
-    description: "Ottiene il meteo corrente per una citta'"
-);
-
-var weatherPlugin = KernelPluginFactory.CreateFromFunctions("WeatherPlugin", [weatherFunction]);
-kernel.Plugins.Add(weatherPlugin);
+// Helper prima delle dichiarazioni di tipo (richiesto dai top-level statements)
+static string BuildPrompt(XPostRequest req, int maxLen)
+{
+    return $@"Sei un copywriter per X (Twitter).
+Genera un singolo post breve, incisivo e naturale.
+- Massimo {maxLen} caratteri
+- Niente preamboli/markdown: solo il testo
+Brief: {req.Topic}
+Audience: {req.Audience}
+Tono: {req.Tone}
+CTA: {req.CallToAction}
+Parole chiave: {req.Keywords}
+Output: solo il testo del post, senza virgolette.";
+}
 
 app.Run();
 
-// Stub di esempio per il meteo; sostituisci con la tua integrazione
-static Task<string> MyWeatherApi(string city)
-{
-    // Qui potresti chiamare un servizio esterno o una tua API
-    var reply = $"Meteo per {city}: soleggiato, 25C";
-    return Task.FromResult(reply);
-}
+// Request e Response models
+public sealed record XPostRequest(
+    string Topic,
+    string? Audience,
+    string? Tone,
+    string? CallToAction,
+    string? Keywords,
+    int? MaxLength,
+    string? Model
+);
 
-// Modello semplice per la richiesta della chat
-public sealed record ChatRequest(string? Message);
+file sealed class ResponsesEnvelope
+{
+    [JsonPropertyName("output_text")] public string? OutputText { get; set; }
+}
